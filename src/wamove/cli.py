@@ -222,11 +222,14 @@ def _build_backup(
                 target.put(CHATSTORAGE + suffix, empty)
         files = report.media_files if report is not None else []
         total = len(files)
-        for done, item in enumerate(files, 1):
-            target.put(item.relative_path, Path(item.source))
+        def progress(done: int, total: int) -> None:
             if done % 100 == 0 or done == total:
                 sys.stdout.write(f"\r  added {done}/{total} media files to the backup")
                 sys.stdout.flush()
+
+        workers = max(1, int(os.environ.get("WAMOVE_JOBS") or os.cpu_count() or 1))
+        target.put_many([(item.relative_path, Path(item.source)) for item in files],
+                        workers=workers, progress=progress)
         if total:
             sys.stdout.write("\n")
         target.seal_databases()

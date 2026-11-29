@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import os
 import plistlib
@@ -246,26 +247,47 @@ class Backup:
         return key, digest.digest(), size
 
     def put(self, relative_path: str, source: Path, domain: str = WA_DOMAIN) -> None:
-        self._ensure_parents(relative_path, domain)
-        existing = self.get(relative_path, domain)
-        if existing and existing.flags == FILE and existing.blob:
-            template = existing.blob
-        else:
-            template = self._template(FILE, domain, "Message/Media/")
-        info = mbfile(template)
-        fid = file_id(domain, relative_path)
-        target = self.payload_path(fid)
-        target.parent.mkdir(exist_ok=True)
-        staging = target.with_name(target.name + ".part")
-        key, digest, size = self._store(source, staging, int(info.get("ProtectionClass") or 3))
-        staging.replace(target)
-        inode = int(info["InodeNumber"]) if existing and info.get("InodeNumber") else self._inode()
-        blob = clone_mbfile(template, relative_path=relative_path, size=size, inode=inode, mtime=int(time.time()),
-                            digest=digest if "Digest" in info else None, key=key)
-        self.conn.execute(
-            "INSERT OR REPLACE INTO Files (fileID, domain, relativePath, flags, file) VALUES (?,?,?,?,?)",
-            (fid, domain, relative_path, FILE, blob))
-        self.written.add(fid)
+        self.put_many([(relative_path, source)], domain)
+
+    def put_many(self, items: list[tuple[str, Path]], domain: str = WA_DOMAIN, workers: int = 1,
+                 progress=None) -> None:
+        """Store several files. Their data is copied on `workers` threads; the manifest is written in order."""
+        if len({path for path, _ in items}) != len(items):
+            workers = 1  # the same file twice: copy in order so the last one wins, as with put()
+        planned = []
+        for relative_path, source in items:
+            self._ensure_parents(relative_path, domain)
+            existing = self.get(relative_path, domain)
+            if existing and existing.flags == FILE and existing.blob:
+                template = existing.blob
+            else:
+                template = self._template(FILE, domain, "Message/Media/")
+            info = mbfile(template)
+            fid = file_id(domain, relative_path)
+            target = self.payload_path(fid)
+            target.parent.mkdir(exist_ok=True)
+            inode = int(info["InodeNumber"]) if existing and info.get("InodeNumber") else None
+            planned.append((relative_path, Path(source), template, info, fid, target, inode))
+
+        def store(plan):
+            _, source, _, info, _, target, _ = plan
+            staging = target.with_name(target.name + ".part")
+            stored = self._store(source, staging, int(info.get("ProtectionClass") or 3))
+            staging.replace(target)
+            return stored
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            for done, (plan, (key, digest, size)) in enumerate(zip(planned, pool.map(store, planned)), 1):
+                relative_path, _, template, info, fid, _, inode = plan
+                blob = clone_mbfile(template, relative_path=relative_path, size=size,
+                                    inode=inode if inode is not None else self._inode(), mtime=int(time.time()),
+                                    digest=digest if "Digest" in info else None, key=key)
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO Files (fileID, domain, relativePath, flags, file) VALUES (?,?,?,?,?)",
+                    (fid, domain, relative_path, FILE, blob))
+                self.written.add(fid)
+                if progress:
+                    progress(done, len(planned))
 
     def prune(self, domain: str = WA_DOMAIN) -> None:
         keep = {r[0] for r in self.conn.execute("SELECT fileID FROM Files WHERE domain=?", (domain,))}

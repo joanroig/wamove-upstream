@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import datetime
 import functools
 import hashlib
@@ -65,6 +66,12 @@ class Report:
 
 def cocoa(ms: int) -> float:
     return ms / 1000 - COCOA_EPOCH
+
+
+def _media_name(media_dir: str, message: Message) -> str:
+    # Derived from the message, so rebuilding and restoring again overwrites the same files
+    # instead of leaving the previous restore's copies behind on the iPhone.
+    return str(uuid.uuid5(MEDIA_NAMESPACE, f"{media_dir}/{int(message.from_me)}/{message.key_id}"))
 
 
 def _sha256(path: str) -> str:
@@ -261,6 +268,7 @@ class Writer:
     def import_archive(self, archive: Archive, media_root: Path | None, thumbnails: Path | None = None) -> Report:
         report = Report()
         self.thumbnails = thumbnails
+        self._prepare_media(archive, str(media_root) if media_root else None)
         touched: set[int] = set()
         for chat in archive.chats:
             session = self._import_chat(chat, archive, report, str(media_root) if media_root else None)
@@ -462,14 +470,12 @@ class Writer:
         size = (media.width, media.height) if media.width and media.height else None
         local = _locate(media.android_path, media_root) if media_root else None
         if local:
-            # Derived from the message, so rebuilding and restoring again overwrites the same files
-            # instead of leaving the previous restore's copies behind on the iPhone.
-            name = str(uuid.uuid5(MEDIA_NAMESPACE, f"{media_dir}/{int(message.from_me)}/{message.key_id}"))
+            name = _media_name(media_dir, message)
             stem = f"Media/{media_dir}/{name[0]}/{name[1]}/{name}"
             path = stem + os.path.splitext(local)[1].lower()
             values["ZMEDIALOCALPATH"] = path
             values["ZFILESIZE"] = os.path.getsize(local)
-            values["ZVCARDNAME"] = _sha256(local)
+            values["ZVCARDNAME"] = getattr(self, "_hashes", {}).get(local) or _sha256(local)
             report.media_files.append(MediaFile(source=local, relative_path=MEDIA_PREFIX + path))
             report.media_linked += 1
             thumbnail = self._thumbnail(message.kind, local, name)
@@ -485,7 +491,53 @@ class Writer:
             values["ZLATITUDE"], values["ZLONGITUDE"] = size[1], size[0]
         return self.insert("ZWAMEDIAITEM", "WAMediaItem", values)
 
+    def _prepare_media(self, archive: Archive, media_root: str | None) -> None:
+        """Hash every media file and make its thumbnail on all cores before the import uses them.
+
+        Both are independent per file, and Pillow, hashlib, sips and ffmpeg do their work outside Python's
+        lock, so threads keep every core busy. The import then reads the results in its usual order, so the
+        output is the same as doing it one file at a time.
+        """
+        self._hashes: dict[str, str] = {}
+        self._made: dict[str, tuple[Path, tuple[int, int] | None] | None] = {}
+        if not media_root:
+            return
+        jobs: dict[str, tuple[Kind, str]] = {}
+        files: set[str] = set()
+        for chat in archive.chats:
+            media_dir = chat.jid if chat.is_group else (chat.lid or chat.jid)
+            for message in chat.messages:
+                media = message.media
+                local = _locate(media.android_path, media_root) if media and media.android_path else None
+                if not local:
+                    continue
+                files.add(local)
+                if self.thumbnails is not None and message.kind in (Kind.IMAGE, Kind.VIDEO, Kind.GIF):
+                    jobs[_media_name(media_dir, message)] = (message.kind, local)
+        workers = max(1, int(os.environ.get("WAMOVE_JOBS") or os.cpu_count() or 1))
+        total = len(files) + len(jobs)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            pending = {pool.submit(_sha256, f): ("hash", f) for f in files}
+            pending.update({pool.submit(self._make_thumbnail, kind, local, name): ("thumb", name)
+                            for name, (kind, local) in jobs.items()})
+            for done, future in enumerate(concurrent.futures.as_completed(pending), 1):
+                what, key = pending[future]
+                if what == "hash":
+                    self._hashes[key] = future.result()
+                else:
+                    self._made[key] = future.result()
+                if done % 2000 == 0 or done == total:
+                    print(f"\r  prepared {done}/{total} media hashes and thumbnails on {workers} cores",
+                          end="", flush=True)
+        if total:
+            print()
+
     def _thumbnail(self, kind: Kind, local: str, name: str) -> tuple[Path, tuple[int, int] | None] | None:
+        if name in getattr(self, "_made", {}):
+            return self._made[name]
+        return self._make_thumbnail(kind, local, name)
+
+    def _make_thumbnail(self, kind: Kind, local: str, name: str) -> tuple[Path, tuple[int, int] | None] | None:
         if self.thumbnails is None:
             return None
         target = self.thumbnails / f"{name}.thumb"

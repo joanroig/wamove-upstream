@@ -132,6 +132,31 @@ def test_documents_and_links_are_written_like_whatsapp(tmp_path: Path) -> None:
     conn.close()
 
 
+def test_parallel_media_preparation_matches_one_core(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    results = []
+    for jobs in ("1", "8"):
+        monkeypatch.setenv("WAMOVE_JOBS", jobs)
+        root = tmp_path / jobs
+        root.mkdir()
+        make_msgstore(root / "msgstore.db")
+        make_media(root / "Media")
+        write_png(root / "Media" / "WhatsApp Images" / "IMG-001.jpg", 300, 200)
+        make_chatstorage(root / CHATSTORAGE)
+        (root / "thumbs").mkdir()
+        archive = msgstore.parse(root / "msgstore.db")
+        writer = chatstorage.Writer(root / CHATSTORAGE, archive.lids)
+        report = writer.import_archive(archive, root / "Media", root / "thumbs")
+        writer.close()
+        conn = sqlite3.connect(root / CHATSTORAGE)
+        rows = conn.execute("SELECT ZMEDIALOCALPATH, ZXMPPTHUMBPATH, ZVCARDNAME, ZLATITUDE, ZLONGITUDE "
+                            "FROM ZWAMEDIAITEM ORDER BY Z_PK").fetchall()
+        conn.close()
+        made = {Path(f.source).name: Path(f.source).read_bytes() for f in report.media_files
+                if f.relative_path.endswith(".thumb")}
+        results.append((rows, made, report.thumbnails))
+    assert results[0] == results[1] and results[0][2] == 1
+
+
 def test_media_file_names_are_stable_across_builds(tmp_path: Path) -> None:
     (tmp_path / "first").mkdir()
     (tmp_path / "second").mkdir()
@@ -247,6 +272,25 @@ def test_seal_databases_adds_empty_side_files(tmp_path: Path, password: str | No
                 if name + suffix != "statusDB/Status.sqlite-wal":
                     assert out.read_bytes() == b""
         assert reopened.read("statusDB/Status.sqlite-wal", out) and out.read_bytes() == live_wal.read_bytes()
+
+
+@pytest.mark.parametrize("password", [None, PASSWORD])
+def test_put_many_on_several_threads(tmp_path: Path, password: str | None) -> None:
+    make_chatstorage(tmp_path / CHATSTORAGE)
+    folder = make_backup(tmp_path / "backup" / UDID, tmp_path / CHATSTORAGE, password)
+    sources = []
+    for i in range(40):
+        source = tmp_path / f"file{i}.jpg"
+        source.write_bytes(os.urandom(1000 + i * 37))
+        sources.append((f"Message/Media/{BOB_LID}/{i % 16:x}/{i % 7}/F{i}.jpg", source))
+    seen = []
+    with Backup(folder, password) as target:
+        target.put_many(sources, workers=8, progress=lambda done, total: seen.append((done, total)))
+        assert target.check() == []
+    assert seen[-1] == (40, 40)
+    reference = ReferenceBackup.from_path(folder, password or "")
+    for relative, source in sources:
+        assert reference.get_entry_by_domain_and_path(WA_DOMAIN, relative).read_bytes() == source.read_bytes()
 
 
 @pytest.mark.parametrize("password", [None, PASSWORD])
