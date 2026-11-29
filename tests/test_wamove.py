@@ -96,6 +96,23 @@ def test_parse_msgstore_skips_group_notices_without_sender(tmp_path: Path) -> No
     assert [m.key_id for m in group.messages] == ["K110", "K111", "K112"]
 
 
+def test_parse_msgstore_moves_video_notes(tmp_path: Path) -> None:
+    make_msgstore(tmp_path / "msgstore.db")
+    conn = sqlite3.connect(tmp_path / "msgstore.db")
+    conn.execute("INSERT INTO message VALUES (170, 10, 0, 'K170', 2, 0, 1726000030000, 81, NULL, 0)")
+    conn.execute("INSERT INTO message VALUES (171, 10, 1, 'K171', NULL, 0, 1726000031000, 28, NULL, 0)")
+    conn.execute("INSERT INTO message_media VALUES (170, 10, 'Media/WhatsApp Video Notes/202452/PTV-001.mp4', "
+                 "9, 'video/mp4', NULL, 4, 480, 480)")
+    conn.execute("INSERT INTO message_media VALUES (171, 10, 'Media/WhatsApp Video/Private/null-WA0001.mp4', "
+                 "9, 'video/mp4', NULL, 12, 1080, 1080)")
+    conn.commit()
+    conn.close()
+    messages = {m.key_id: m for m in next(c for c in msgstore.parse(tmp_path / "msgstore.db").chats
+                                          if c.jid == ALICE).messages}
+    assert messages["K170"].kind.value == "video" and messages["K171"].kind.value == "video"
+    assert messages["K170"].media.android_path.endswith("PTV-001.mp4")
+
+
 def import_fixture(tmp_path: Path) -> tuple[Path, chatstorage.Report]:
     make_msgstore(tmp_path / "msgstore.db")
     make_media(tmp_path / "Media")
