@@ -85,6 +85,17 @@ def test_parse_msgstore_merges_hd_copies(tmp_path: Path) -> None:
     assert messages["K131"].media.android_path == "Media/WhatsApp Video/VID-002.mp4"
 
 
+def test_parse_msgstore_skips_group_notices_without_sender(tmp_path: Path) -> None:
+    make_msgstore(tmp_path / "msgstore.db")
+    conn = sqlite3.connect(tmp_path / "msgstore.db")
+    conn.execute("INSERT INTO message VALUES (150, 11, 0, 'K150', NULL, 0, 1726000010500, 0, 'Family 2.0', 0)")
+    conn.commit()
+    conn.close()
+    group = next(c for c in msgstore.parse(tmp_path / "msgstore.db").chats if c.jid == GROUP)
+    assert "K150" not in [m.key_id for m in group.messages]
+    assert [m.key_id for m in group.messages] == ["K110", "K111", "K112"]
+
+
 def import_fixture(tmp_path: Path) -> tuple[Path, chatstorage.Report]:
     make_msgstore(tmp_path / "msgstore.db")
     make_media(tmp_path / "Media")

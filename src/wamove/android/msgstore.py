@@ -207,6 +207,10 @@ def parse(path: Path, contacts: dict[str, str] | None = None) -> Archive:
         if kind in (Kind.TEXT, Kind.UNKNOWN) and not text:
             continue
         sender = phone(row["sender"]) if "@" in (row["sender"] or "") and not row["from_me"] else None
+        if chat.is_group and not row["from_me"] and sender is None:
+            # Old group notices (such as a new group name) were stored as text with no sender. WhatsApp
+            # requires a sender on every incoming group message, and notices are not moved anyway.
+            continue
         message = Message(
             key_id=row["key_id"],
             from_me=bool(row["from_me"]),
