@@ -43,6 +43,21 @@ class Location:
 
 
 @dataclass
+class Quote:
+    """The message a reply quotes, as Android kept it with the reply."""
+    key_id: str
+    from_me: bool
+    sender_jid: str | None
+    kind: Kind
+    text: str | None = None
+    media: Media | None = None
+    file_hash: str | None = None
+    thumbnail: bytes | None = None
+    location: Location | None = None
+    vcard: str | None = None
+
+
+@dataclass
 class Message:
     key_id: str
     from_me: bool
@@ -54,6 +69,7 @@ class Message:
     location: Location | None = None
     vcard: str | None = None
     starred: bool = False
+    quote: Quote | None = None
 
 
 @dataclass

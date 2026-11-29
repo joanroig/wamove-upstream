@@ -189,6 +189,86 @@ def test_voice_notes_and_contact_cards_match_whatsapp(tmp_path: Path) -> None:
     conn.close()
 
 
+def _decode(data: bytes) -> list[tuple[int, object]]:
+    fields, i = [], 0
+
+    def varint() -> int:
+        nonlocal i
+        value = shift = 0
+        while True:
+            byte = data[i]
+            i += 1
+            value |= (byte & 0x7F) << shift
+            shift += 7
+            if byte < 0x80:
+                return value
+    while i < len(data):
+        key = varint()
+        if key & 7 == 0:
+            fields.append((key >> 3, varint()))
+        elif key & 7 == 1:
+            fields.append((key >> 3, struct.unpack("<d", data[i:i + 8])[0]))
+            i += 8
+        else:
+            size = varint()
+            fields.append((key >> 3, data[i:i + size]))
+            i += size
+    return fields
+
+
+def test_replies_store_the_quoted_message_like_whatsapp(tmp_path: Path) -> None:
+    make_msgstore(tmp_path / "msgstore.db")
+    conn = sqlite3.connect(tmp_path / "msgstore.db")
+    conn.executescript("""
+        CREATE TABLE message_quoted (message_row_id INTEGER PRIMARY KEY, chat_row_id INTEGER,
+            parent_message_chat_row_id INTEGER, from_me INTEGER, sender_jid_row_id INTEGER, key_id TEXT,
+            timestamp INTEGER, message_type INTEGER, text_data TEXT);
+        CREATE TABLE message_quoted_media (message_row_id INTEGER PRIMARY KEY, file_path TEXT, file_size INTEGER,
+            mime_type TEXT, file_length INTEGER, width INTEGER, height INTEGER, file_hash TEXT,
+            media_duration INTEGER, thumbnail BLOB, media_caption TEXT, media_name TEXT);
+        INSERT INTO message VALUES (160, 10, 1, 'K160', NULL, 0, 1726000020000, 0, 'replying to alice', 0);
+        INSERT INTO message VALUES (161, 10, 0, 'K161', 2, 0, 1726000021000, 0, 'about your photo', 0);
+        INSERT INTO message VALUES (162, 11, 1, 'K162', NULL, 0, 1726000022000, 0, 'nice sticker', 0);
+        INSERT INTO message_quoted VALUES (160, 10, 10, 0, 0, 'K100', 1726000001000, 0, 'hi from alice');
+        INSERT INTO message_quoted VALUES (161, 10, 10, 1, 0, 'K101', 1726000002000, 1, NULL);
+        INSERT INTO message_quoted VALUES (162, 11, 11, 0, 3, 'K163', 1726000011500, 20, NULL);
+        INSERT INTO message_quoted_media VALUES (161, NULL, 0, 'image/jpeg', 5000, 640, 480,
+            'n4bQgYhMfWWaL+qgxVrQFaO/TxsrC4Is0V1sFbDwCgg=', 0, X'FFD8FFE0', 'sunset', NULL);
+        INSERT INTO message_quoted_media VALUES (162, NULL, 0, 'image/webp', 900, 512, 512, NULL, 0, NULL, NULL, NULL);
+    """)
+    conn.commit()
+    conn.close()
+    make_media(tmp_path / "Media")
+    make_chatstorage(tmp_path / CHATSTORAGE)
+    conn = sqlite3.connect(tmp_path / CHATSTORAGE)
+    conn.execute("ALTER TABLE ZWAMEDIAITEM ADD COLUMN ZMETADATA BLOB")
+    conn.commit()
+    conn.close()
+    archive = msgstore.parse(tmp_path / "msgstore.db")
+    writer = chatstorage.Writer(tmp_path / CHATSTORAGE, archive.lids)
+    writer.own_jid = "999@lid"
+    report = writer.import_archive(archive, tmp_path / "Media")
+    writer.close()
+    assert report.quotes == 3
+    conn = sqlite3.connect(tmp_path / CHATSTORAGE)
+    meta = dict(conn.execute("SELECT m.ZSTANZAID, i.ZMETADATA FROM ZWAMESSAGE m JOIN ZWAMEDIAITEM i "
+                             "ON i.Z_PK = m.ZMEDIAITEM WHERE m.ZSTANZAID IN ('K160', 'K161', 'K162')"))
+    peer = conn.execute("SELECT ZTOJID FROM ZWAMESSAGE WHERE ZSTANZAID='K160'").fetchone()[0]
+    conn.close()
+    text = dict(_decode(meta["K160"]))
+    assert text[5] == b"K100" and text[6] == peer.encode() and _decode(text[19]) == [(1, b"hi from alice")]
+    photo = dict(_decode(meta["K161"]))
+    assert photo[5] == b"K101" and photo[6] == b"999@lid"
+    (number, body), = _decode(photo[19])
+    image = _decode(body)
+    assert number == 3 and [f for f, _ in image] == [2, 3, 4, 5, 6, 7, 16, 31]
+    assert dict(image)[3] == b"sunset" and dict(image)[16] == b"\xff\xd8\xff\xe0" and len(dict(image)[4]) == 32
+    sticker = dict(_decode(meta["K162"]))
+    assert sticker[5] == b"K163" and sticker[6] in (BOB_PN.encode(), BOB_LID.encode())
+    (number, body), = _decode(sticker[19])
+    assert number == 26 and dict(_decode(body))[5] == b"image/webp"
+
+
 def test_media_file_names_are_stable_across_builds(tmp_path: Path) -> None:
     (tmp_path / "first").mkdir()
     (tmp_path / "second").mkdir()

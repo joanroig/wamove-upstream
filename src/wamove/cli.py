@@ -5,8 +5,11 @@ import getpass
 import json
 import logging
 import os
+import plistlib
+import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 from contextlib import closing
@@ -19,6 +22,27 @@ from .ios import chatstorage, device, history
 from .model import Archive
 
 CHATSTORAGE = ios_backup.CHATSTORAGE
+
+
+def own_jid(saved: ios_backup.Backup) -> str | None:
+    """This account's own WhatsApp ID, which quotes of its own messages name as the sender."""
+    preference = "Library/Preferences/group.net.whatsapp.WhatsApp.shared.plist"
+    with tempfile.TemporaryDirectory() as scratch:
+        path = Path(scratch) / "preferences.plist"
+        if not saved.read(preference, path):
+            return None
+        for key in ("lid", "OwnJabberID"):
+            try:
+                value = plistlib.loads(path.read_bytes()).get(key)
+            except (plistlib.InvalidFileException, ValueError, OverflowError):
+                if not shutil.which("plutil"):
+                    return None
+                result = subprocess.run(["plutil", "-extract", key, "raw", "-o", "-", str(path)],
+                                        capture_output=True, text=True)
+                value = result.stdout.strip() if result.returncode == 0 else None
+            if isinstance(value, str) and re.fullmatch(r"[0-9]+@(lid|s\.whatsapp\.net)", value):
+                return value
+    return None
 
 
 class Failure(Exception):
@@ -199,6 +223,7 @@ def _build_backup(
             target.read(name, scratch / name)
         report = None
         with closing(chatstorage.Writer(database, archive.lids if archive is not None else None)) as writer:
+            writer.own_jid = own_jid(target)
             if archive is not None:
                 media = None if no_media or not work.media.is_dir() else work.media
                 thumbnails = scratch / "thumbs"
@@ -210,6 +235,7 @@ def _build_backup(
             raise Failure("the converted database failed its checks:\n  " + "\n  ".join(problems))
         if report is not None:
             print(f"  {report.sessions_created} chats created, {report.sessions_reused} merged into existing ones")
+            print(f"  {report.quotes} replies show the message they quote")
             print(f"  {report.messages_written} messages added, {report.messages_skipped} were already there")
             print(f"  {report.media_linked} media files found, {report.media_missing} missing on the Android phone, "
                   f"{report.thumbnails} thumbnails made")

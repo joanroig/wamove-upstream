@@ -1,18 +1,20 @@
 from __future__ import annotations
 
 import base64
+import dataclasses
 import concurrent.futures
 import datetime
 import functools
 import hashlib
 import os
 import re
+import struct
 import sqlite3
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..model import MEDIA_KINDS, Archive, Chat, Kind, Message
+from ..model import MEDIA_KINDS, Archive, Chat, Kind, Message, Quote
 from . import thumbs
 
 COCOA_EPOCH = 978307200
@@ -65,11 +67,81 @@ class Report:
     media_linked: int = 0
     media_missing: int = 0
     thumbnails: int = 0
+    quotes: int = 0
     media_files: list[MediaFile] = field(default_factory=list)
 
 
 def cocoa(ms: int) -> float:
     return ms / 1000 - COCOA_EPOCH
+
+
+def _varint(value: int) -> bytes:
+    out = bytearray()
+    value &= (1 << 64) - 1
+    while True:
+        byte, value = value & 0x7F, value >> 7
+        out.append(byte | (0x80 if value else 0))
+        if not value:
+            return bytes(out)
+
+
+def _proto(fields: list[tuple[int, object]]) -> bytes:
+    """Protobuf: ints as varints, floats as doubles, str and bytes as length-delimited; None is left out."""
+    out = bytearray()
+    for number, value in fields:
+        if value is None:
+            continue
+        if isinstance(value, bool) or isinstance(value, int):
+            out += _varint(number << 3) + _varint(int(value))
+        elif isinstance(value, float):
+            out += _varint(number << 3 | 1) + struct.pack("<d", value)
+        else:
+            data = value.encode() if isinstance(value, str) else bytes(value)
+            out += _varint(number << 3 | 2) + _varint(len(data)) + data
+    return bytes(out)
+
+
+def _quoted_content(quote: Quote) -> bytes | None:
+    """The quoted message in WhatsApp's own Message format, with the fields WhatsApp writes itself when
+    someone replies to an imported message: no download link or media key, only what is known locally."""
+    media = quote.media
+    digest = None
+    if quote.file_hash:
+        try:
+            digest = base64.b64decode(quote.file_hash)
+        except ValueError:
+            digest = None
+    size = media.size if media and media.size else None
+    if quote.kind is Kind.TEXT:
+        return _proto([(1, quote.text)]) if quote.text else None
+    if quote.kind is Kind.IMAGE:
+        body = [(2, media.mime_type or "image/jpeg"), (3, media.caption), (4, digest), (5, size),
+                (6, media.height or None), (7, media.width or None), (16, quote.thumbnail), (31, 0)]
+        return _proto([(3, _proto(body))])
+    if quote.kind in (Kind.VIDEO, Kind.GIF):
+        body = [(2, media.mime_type or "video/mp4"), (3, digest), (4, size), (5, int(media.duration_s or 0)),
+                (7, media.caption), (8, 1 if quote.kind is Kind.GIF else None), (9, media.height or None),
+                (10, media.width or None), (16, quote.thumbnail), (31, 0)]
+        return _proto([(9, _proto(body))])
+    if quote.kind in (Kind.AUDIO, Kind.VOICE):
+        body = [(2, media.mime_type or "audio/ogg; codecs=opus"), (3, digest), (4, size),
+                (5, int(media.duration_s or 0)), (6, 1 if quote.kind is Kind.VOICE else None)]
+        return _proto([(8, _proto(body))])
+    if quote.kind is Kind.STICKER:
+        body = [(2, digest), (5, media.mime_type or "image/webp"), (6, media.height or 64),
+                (7, media.width or 64), (9, size), (13, 0)]
+        return _proto([(26, _proto(body))])
+    if quote.kind is Kind.DOCUMENT:
+        body = [(2, media.mime_type), (3, media.file_name), (4, digest), (5, size), (8, media.file_name),
+                (16, quote.thumbnail)]
+        return _proto([(7, _proto(body))])
+    if quote.kind is Kind.LOCATION and quote.location:
+        place = quote.location
+        return _proto([(5, _proto([(1, float(place.latitude)), (2, float(place.longitude)), (3, place.name)]))])
+    if quote.kind is Kind.CONTACT and quote.vcard:
+        name = _vcard_name(quote.vcard)
+        return _proto([(4, _proto([(1, name), (16, quote.vcard)]))])
+    return None
 
 
 def _media_name(media_dir: str, message: Message) -> str:
@@ -163,6 +235,8 @@ class Writer:
         self.conn = sqlite3.connect(path.resolve().as_uri(), uri=True)
         self.conn.row_factory = sqlite3.Row
         self.lids = lids or {}
+        self.own_jid: str | None = None  # this account's own ID, for quotes of its own messages
+        self._imported_media: dict[str, dict] = {}  # what an imported message's media looks like, by key
         self.thumbnails: Path | None = None
         self.columns = {
             name: [r[1] for r in self.conn.execute(f'PRAGMA table_info("{name}")')]
@@ -461,11 +535,44 @@ class Writer:
                 })
         wants_item = is_media or (message.kind is Kind.LOCATION and message.location) or \
             (message.kind is Kind.CONTACT and message.vcard)
+        item = None
         if wants_item and "ZWAMEDIAITEM" in self.columns:
             item = self._media_item(pk, message, report, media_root, media_dir)
             if item:
                 self.update("ZWAMESSAGE", pk, {"ZMEDIAITEM": item})
+        if message.quote and "ZWAMEDIAITEM" in self.columns and "ZMETADATA" in self.columns["ZWAMEDIAITEM"]:
+            self._quote(pk, item, chat, peer, message.quote, report)
         return pk
+
+    def _quote(self, pk: int, item: int | None, chat: Chat, peer: str, quote: Quote, report: Report) -> None:
+        """Store what a reply quotes the way WhatsApp does: in the reply's media item metadata, with the
+        quoted message's ID (5), its sender (6) and the quoted content (19)."""
+        if quote.from_me:
+            sender = self.own_jid
+        elif chat.is_group:
+            sender = quote.sender_jid
+            lid = self.lids.get(sender) if sender else None
+            if lid and self.conv["member_lid"]:
+                sender = lid
+        else:
+            sender = peer
+        imported = self._imported_media.get(quote.key_id)
+        if imported and quote.media is not None:
+            # Describe the quoted media as it was imported, which is what WhatsApp itself does when replying
+            # to an imported message (an HD pair, for example, was imported with its HD file).
+            quote = dataclasses.replace(quote, file_hash=imported["hash"] or quote.file_hash, media=dataclasses.replace(
+                quote.media, size=imported["size"] or quote.media.size, mime_type=imported["mime"] or quote.media.mime_type,
+                width=imported["width"] or quote.media.width, height=imported["height"] or quote.media.height))
+        content = _quoted_content(quote)
+        if not sender or content is None:
+            return
+        metadata = _proto([(5, quote.key_id), (6, sender), (19, content)])
+        if item is None:
+            item = self.insert("ZWAMEDIAITEM", "WAMediaItem", {"ZMESSAGE": pk, "ZMETADATA": metadata})
+            self.update("ZWAMESSAGE", pk, {"ZMEDIAITEM": item})
+        else:
+            self.update("ZWAMEDIAITEM", item, {"ZMETADATA": metadata})
+        report.quotes += 1
 
     def _media_item(self, message_pk: int, message: Message, report: Report, media_root: str | None,
                     media_dir: str) -> int | None:
@@ -521,6 +628,10 @@ class Writer:
             report.media_missing += 1
         if size and message.kind in VISUAL_KINDS:
             values["ZLATITUDE"], values["ZLONGITUDE"] = size[1], size[0]
+        if local:
+            self._imported_media[message.key_id] = {
+                "hash": values.get("ZVCARDNAME"), "size": values.get("ZFILESIZE"), "mime": media.mime_type,
+                "width": size[0] if size else None, "height": size[1] if size else None}
         return self.insert("ZWAMEDIAITEM", "WAMediaItem", values)
 
     def _prepare_media(self, archive: Archive, media_root: str | None) -> None:

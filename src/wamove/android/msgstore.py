@@ -4,7 +4,7 @@ import re
 import sqlite3
 from pathlib import Path
 
-from ..model import MEDIA_KINDS, Archive, Chat, Kind, Location, Media, Message, Participant
+from ..model import MEDIA_KINDS, Archive, Chat, Kind, Location, Media, Message, Participant, Quote
 
 TYPES = {
     0: Kind.TEXT,
@@ -77,6 +77,58 @@ def _lid_names(conn: sqlite3.Connection, tables: dict[str, set[str]]) -> dict[st
 
 def _is_voice(mime: str | None, path: str | None) -> bool:
     return bool(mime and "opus" in mime.lower()) or bool(path and "/WhatsApp Voice Notes/" in path)
+
+
+# Quoted message types that a reply can carry: the same codes as message.message_type
+QUOTABLE = {0: Kind.TEXT, 1: Kind.IMAGE, 2: Kind.AUDIO, 3: Kind.VIDEO, 4: Kind.CONTACT, 5: Kind.LOCATION,
+            9: Kind.DOCUMENT, 13: Kind.GIF, 20: Kind.STICKER}
+
+
+def _quotes(conn: sqlite3.Connection, tables: dict[str, set[str]], phone) -> dict[int, Quote]:
+    """What each reply quotes, from Android's copy of the quoted message."""
+    cols = tables.get("message_quoted", set())
+    if not {"message_row_id", "key_id", "from_me", "message_type"} <= cols:
+        return {}
+    joins, extra = [], []
+    for table, alias, wanted in (
+            ("message_quoted_media", "qm", ("mime_type", "file_length", "file_size", "width", "height",
+                                            "file_hash", "media_duration", "thumbnail", "media_caption",
+                                            "media_name", "file_path")),
+            ("message_quoted_location", "ql", ("latitude", "longitude", "place_name")),
+            ("message_quoted_vcard", "qv", ("vcard",))):
+        if table in tables:
+            joins.append(f"LEFT JOIN {table} {alias} ON {alias}.message_row_id = q.message_row_id")
+        for column in wanted:
+            extra.append(f"{alias}.{column} AS {alias}_{column}" if column in tables.get(table, ())
+                         else f"NULL AS {alias}_{column}")
+    rows = conn.execute(
+        "SELECT q.message_row_id AS row_id, q.key_id, q.from_me, q.message_type, q.text_data, "
+        f"j.raw_string AS sender, {', '.join(extra)} FROM message_quoted q "
+        f"LEFT JOIN jid j ON j._id = q.sender_jid_row_id {' '.join(joins)}")
+    quotes: dict[int, Quote] = {}
+    for row in rows:
+        kind = QUOTABLE.get(int(row["message_type"] or 0))
+        if kind is None or not row["key_id"]:
+            continue
+        media = None
+        if kind not in (Kind.TEXT, Kind.LOCATION, Kind.CONTACT):
+            media = Media(android_path=row["qm_file_path"], mime_type=row["qm_mime_type"],
+                          size=row["qm_file_length"] or row["qm_file_size"], duration_s=row["qm_media_duration"],
+                          width=row["qm_width"], height=row["qm_height"], file_name=row["qm_media_name"],
+                          caption=row["qm_media_caption"] or row["text_data"])
+            if kind is Kind.AUDIO and _is_voice(row["qm_mime_type"], row["qm_file_path"]):
+                kind = Kind.VOICE
+        location = None
+        if kind is Kind.LOCATION and row["ql_latitude"] is not None:
+            location = Location(float(row["ql_latitude"]), float(row["ql_longitude"] or 0), row["ql_place_name"])
+        if kind is Kind.TEXT and not row["text_data"]:
+            continue
+        sender = row["sender"] if row["sender"] and "@" in row["sender"] else None
+        quotes[row["row_id"]] = Quote(
+            key_id=row["key_id"], from_me=bool(row["from_me"]), sender_jid=phone(sender) if sender else None,
+            kind=kind, text=row["text_data"], media=media, file_hash=row["qm_file_hash"],
+            thumbnail=row["qm_thumbnail"], location=location, vcard=row["qv_vcard"])
+    return quotes
 
 
 def parse(path: Path, contacts: dict[str, str] | None = None) -> Archive:
@@ -166,6 +218,7 @@ def parse(path: Path, contacts: dict[str, str] | None = None) -> Archive:
         ).fetchall())
     imported: dict[int, Message] = {}
     hd_media: dict[int, Media] = {}
+    quotes = _quotes(conn, tables, phone)
 
     message_sql = (
         "SELECT message._id AS row_id, message.chat_row_id AS chat_id, message.from_me AS from_me, "
@@ -222,6 +275,7 @@ def parse(path: Path, contacts: dict[str, str] | None = None) -> Archive:
             location=location,
             vcard=row["vcard"],
             starred=bool(row["starred"]),
+            quote=quotes.get(row["row_id"]),
         )
         chat.messages.append(message)
         imported[row["row_id"]] = message
