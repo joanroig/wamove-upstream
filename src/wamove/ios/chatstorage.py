@@ -22,6 +22,7 @@ IOS_TYPE = {
     Kind.TEXT: 0,
     Kind.IMAGE: 1,
     Kind.VIDEO: 2,
+    Kind.VIDEO_NOTE: 54,  # a round video note, as WhatsApp writes one on the iPhone
     Kind.AUDIO: 3,
     Kind.VOICE: 3,
     Kind.CONTACT: 4,
@@ -45,7 +46,7 @@ LINK_TEXT = re.compile(r"(?i)\b(?:https?://|www\.)[^\s<>\"]+")
 LINK_TRAILING = ".,;:!?'\")]}>"
 MEDIA_NAMESPACE = uuid.UUID("5b0f3c1e-8a4d-4f6e-9c2b-7d1a0e6f4b38")  # names imported media files
 SYSTEM_TYPES = (6, 10)
-VISUAL_KINDS = frozenset({Kind.IMAGE, Kind.VIDEO, Kind.GIF, Kind.STICKER})
+VISUAL_KINDS = frozenset({Kind.IMAGE, Kind.VIDEO, Kind.VIDEO_NOTE, Kind.GIF, Kind.STICKER})
 
 
 class ChatStorageError(Exception):
@@ -118,7 +119,7 @@ def _quoted_content(quote: Quote) -> bytes | None:
         body = [(2, media.mime_type or "image/jpeg"), (3, media.caption), (4, digest), (5, size),
                 (6, media.height or None), (7, media.width or None), (16, quote.thumbnail), (31, 0)]
         return _proto([(3, _proto(body))])
-    if quote.kind in (Kind.VIDEO, Kind.GIF):
+    if quote.kind in (Kind.VIDEO, Kind.VIDEO_NOTE, Kind.GIF):
         body = [(2, media.mime_type or "video/mp4"), (3, digest), (4, size), (5, int(media.duration_s or 0)),
                 (7, media.caption), (8, 1 if quote.kind is Kind.GIF else None), (9, media.height or None),
                 (10, media.width or None), (16, quote.thumbnail), (31, 0)]
@@ -202,8 +203,8 @@ def _links(text: str) -> list[str]:
 
 def _media_section(message: Message) -> str | None:
     """Which tab of the chat's media browser lists the message: documents go to Docs, the rest to Media."""
-    if message.kind not in MEDIA_KINDS or message.kind in (Kind.STICKER, Kind.AUDIO, Kind.VOICE):
-        return None  # WhatsApp lists stickers, voice notes and audio in no media tab
+    if message.kind not in MEDIA_KINDS or message.kind in (Kind.STICKER, Kind.VOICE):
+        return None  # WhatsApp gives stickers and voice notes no media section; audio files do get one
     prefix = "doc-" if message.kind is Kind.DOCUMENT else ""
     return prefix + _section(message.timestamp_ms)
 
@@ -655,7 +656,7 @@ class Writer:
                 if not local:
                     continue
                 files.add(local)
-                if self.thumbnails is not None and message.kind in (Kind.IMAGE, Kind.VIDEO, Kind.GIF):
+                if self.thumbnails is not None and message.kind in (Kind.IMAGE, Kind.VIDEO, Kind.VIDEO_NOTE, Kind.GIF):
                     jobs[_media_name(media_dir, message)] = (message.kind, local)
         workers = max(1, int(os.environ.get("WAMOVE_JOBS") or os.cpu_count() or 1))
         total = len(files) + len(jobs)
@@ -687,7 +688,7 @@ class Writer:
         if kind is Kind.IMAGE:
             measured = thumbs.image(local, target)
             return (target, measured) if measured else None
-        if kind in (Kind.VIDEO, Kind.GIF) and thumbs.video(local, target):
+        if kind in (Kind.VIDEO, Kind.VIDEO_NOTE, Kind.GIF) and thumbs.video(local, target):
             return target, None
         return None
 

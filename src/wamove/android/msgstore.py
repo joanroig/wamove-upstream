@@ -23,8 +23,8 @@ TYPES = {
     16: Kind.LOCATION,
     20: Kind.STICKER,
     24: Kind.SYSTEM,
-    28: Kind.VIDEO,  # square video messages saved under WhatsApp Video/Private
-    81: Kind.VIDEO,  # video notes, the round videos under WhatsApp Video Notes
+    28: Kind.VIDEO_NOTE,  # square video messages saved under WhatsApp Video/Private
+    81: Kind.VIDEO_NOTE,  # video notes, the round videos under WhatsApp Video Notes
     90: Kind.SYSTEM,
 }
 SKIPPED_KINDS = (Kind.SYSTEM, Kind.REVOKED)

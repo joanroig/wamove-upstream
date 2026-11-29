@@ -107,10 +107,23 @@ def test_parse_msgstore_moves_video_notes(tmp_path: Path) -> None:
                  "9, 'video/mp4', NULL, 12, 1080, 1080)")
     conn.commit()
     conn.close()
-    messages = {m.key_id: m for m in next(c for c in msgstore.parse(tmp_path / "msgstore.db").chats
-                                          if c.jid == ALICE).messages}
-    assert messages["K170"].kind.value == "video" and messages["K171"].kind.value == "video"
+    archive = msgstore.parse(tmp_path / "msgstore.db")
+    messages = {m.key_id: m for m in next(c for c in archive.chats if c.jid == ALICE).messages}
+    assert messages["K170"].kind.value == "video note" and messages["K171"].kind.value == "video note"
     assert messages["K170"].media.android_path.endswith("PTV-001.mp4")
+    make_media(tmp_path / "Media")
+    for name in ("WhatsApp Video Notes/202452/PTV-001.mp4", "WhatsApp Video/Private/null-WA0001.mp4"):
+        (tmp_path / "Media" / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "Media" / name).write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    make_chatstorage(tmp_path / CHATSTORAGE)
+    writer = chatstorage.Writer(tmp_path / CHATSTORAGE, archive.lids)
+    writer.import_archive(archive, tmp_path / "Media")
+    writer.close()
+    conn = sqlite3.connect(tmp_path / CHATSTORAGE)
+    rows = conn.execute("SELECT m.ZMESSAGETYPE, m.ZMEDIASECTIONID, i.ZMEDIALOCALPATH FROM ZWAMESSAGE m JOIN ZWAMEDIAITEM i "
+                        "ON i.Z_PK = m.ZMEDIAITEM WHERE m.ZSTANZAID IN ('K170', 'K171')").fetchall()
+    conn.close()
+    assert len(rows) == 2 and all(t == 54 and section and path.endswith(".mp4") for t, section, path in rows)
 
 
 def import_fixture(tmp_path: Path) -> tuple[Path, chatstorage.Report]:

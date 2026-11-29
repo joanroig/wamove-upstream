@@ -8,6 +8,7 @@ class Kind(str, Enum):
     TEXT = "text"
     IMAGE = "image"
     VIDEO = "video"
+    VIDEO_NOTE = "video note"
     AUDIO = "audio"
     VOICE = "voice"
     DOCUMENT = "document"
@@ -20,7 +21,7 @@ class Kind(str, Enum):
     UNKNOWN = "unknown"
 
 
-MEDIA_KINDS = frozenset({Kind.IMAGE, Kind.VIDEO, Kind.AUDIO, Kind.VOICE, Kind.DOCUMENT, Kind.GIF, Kind.STICKER})
+MEDIA_KINDS = frozenset({Kind.IMAGE, Kind.VIDEO, Kind.VIDEO_NOTE, Kind.AUDIO, Kind.VOICE, Kind.DOCUMENT, Kind.GIF, Kind.STICKER})
 
 
 @dataclass
