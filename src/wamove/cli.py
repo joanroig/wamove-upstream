@@ -229,6 +229,7 @@ def _build_backup(
                 sys.stdout.flush()
         if total:
             sys.stdout.write("\n")
+        target.seal_databases()
         problems = target.check()
         if problems:
             raise Failure("the modified backup failed its checks:\n  " + "\n  ".join(problems[:20]))
@@ -268,6 +269,10 @@ def restore(work: Work, args: argparse.Namespace, source: Path) -> None:
     if phone.find_my is None:
         print("Could not tell whether Find My is on. If the restore fails, turn it off and try again.")
     password = backup_password(source / udid)
+    with ios_backup.Backup(source / udid, password) as saved:
+        sealed = saved.seal_databases()
+    if sealed:
+        print(f"Added {sealed} empty database side files so stale ones on the iPhone are replaced.")
     print("Restoring WhatsApp's data to the iPhone. Keep it plugged in; it restarts when done.")
     print("Afterwards it goes through its setup screens. The home screen layout may be reset and some apps,")
     print("WhatsApp included, may need downloading again; their data stays.")

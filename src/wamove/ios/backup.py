@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import struct
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -276,6 +277,28 @@ class Backup:
                         payload.unlink()
                 if not any(bucket.iterdir()):
                     bucket.rmdir()
+
+    def seal_databases(self, domain: str = WA_DOMAIN) -> int:
+        """Give every SQLite database an empty -wal and -shm unless the backup already holds them.
+
+        A restore replaces each database's main file but never deletes files, so the side files of the
+        WhatsApp that ran before stay on the iPhone. SQLite does not check that a -wal belongs to its main
+        file and replays it anyway, which corrupts the restored database (WhatsApp then aborts at launch).
+        Restoring empty side files overwrites the stale ones. Returns how many were added.
+        """
+        databases = [row[0] for row in self.conn.execute(
+            "SELECT relativePath FROM Files WHERE domain=? AND flags=? AND relativePath LIKE '%.sqlite'",
+            (domain, FILE))]
+        added = 0
+        with tempfile.TemporaryDirectory() as scratch:
+            empty = Path(scratch) / "empty"
+            empty.write_bytes(b"")
+            for database in databases:
+                for suffix in ("-wal", "-shm"):
+                    if self.get(database + suffix, domain) is None:
+                        self.put(database + suffix, empty, domain)
+                        added += 1
+        return added
 
     def check(self, domain: str = WA_DOMAIN) -> list[str]:
         problems: list[str] = []

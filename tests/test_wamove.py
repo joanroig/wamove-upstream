@@ -186,6 +186,34 @@ def test_image_thumbnail(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("password", [None, PASSWORD])
+def test_seal_databases_adds_empty_side_files(tmp_path: Path, password: str | None) -> None:
+    make_chatstorage(tmp_path / CHATSTORAGE)
+    folder = make_backup(tmp_path / "backup" / UDID, tmp_path / CHATSTORAGE, password)
+    database = tmp_path / "db.sqlite"
+    database.write_bytes(b"SQLite format 3\x00" + os.urandom(2000))
+    live_wal = tmp_path / "live.wal"
+    live_wal.write_bytes(os.urandom(500))
+    with Backup(folder, password) as target:
+        target.put("ContactsV2.sqlite", database)
+        target.put("statusDB/Status.sqlite", database)
+        target.put("statusDB/Status.sqlite-wal", live_wal)
+        expected = sum(target.get(name + suffix) is None
+                       for name in (CHATSTORAGE, "ContactsV2.sqlite", "statusDB/Status.sqlite")
+                       for suffix in ("-wal", "-shm"))
+        assert target.seal_databases() == expected
+        assert target.seal_databases() == 0
+        assert target.check() == []
+    with Backup(folder, password) as reopened:
+        out = tmp_path / "out"
+        for name in (CHATSTORAGE, "ContactsV2.sqlite", "statusDB/Status.sqlite"):
+            for suffix in ("-wal", "-shm"):
+                assert reopened.read(name + suffix, out)
+                if name + suffix != "statusDB/Status.sqlite-wal":
+                    assert out.read_bytes() == b""
+        assert reopened.read("statusDB/Status.sqlite-wal", out) and out.read_bytes() == live_wal.read_bytes()
+
+
+@pytest.mark.parametrize("password", [None, PASSWORD])
 def test_backup_put_and_read(tmp_path: Path, password: str | None) -> None:
     make_chatstorage(tmp_path / CHATSTORAGE)
     folder = make_backup(tmp_path / "backup" / UDID, tmp_path / CHATSTORAGE, password)
