@@ -36,6 +36,8 @@ GROUP = 1
 MEDIA_PREFIX = "Message/"
 # WhatsApp sets this ZFLAGS bit on text messages that contain a link; the chat's Links tab lists them.
 LINK_FLAG = 0x8000
+# ZWAMEDIAITEM.ZMEDIAORIGIN of a recorded voice note, as WhatsApp writes it; other media keep the learned value.
+VOICE_ORIGIN = 1
 LINK = re.compile(r"(?i)\b(?:https?://|www\.)\S")
 LINK_TEXT = re.compile(r"(?i)\b(?:https?://|www\.)[^\s<>\"]+")
 LINK_TRAILING = ".,;:!?'\")]}>"
@@ -128,8 +130,8 @@ def _links(text: str) -> list[str]:
 
 def _media_section(message: Message) -> str | None:
     """Which tab of the chat's media browser lists the message: documents go to Docs, the rest to Media."""
-    if message.kind not in MEDIA_KINDS or message.kind is Kind.STICKER:
-        return None
+    if message.kind not in MEDIA_KINDS or message.kind in (Kind.STICKER, Kind.AUDIO, Kind.VOICE):
+        return None  # WhatsApp lists stickers, voice notes and audio in no media tab
     prefix = "doc-" if message.kind is Kind.DOCUMENT else ""
     return prefix + _section(message.timestamp_ms)
 
@@ -408,6 +410,8 @@ class Writer:
         text = None if is_media else message.text
         if message.kind is Kind.DOCUMENT:
             text = _document_name(message)  # WhatsApp shows a document's name from the message text
+        if message.kind is Kind.CONTACT and message.vcard:
+            text = None  # the card carries the name; WhatsApp leaves the message text empty
         if message.kind is Kind.LOCATION and not message.location:
             kind_type, text = 0, message.text or "[Location]"
         if message.kind is Kind.CONTACT and not message.vcard:
@@ -473,11 +477,16 @@ class Writer:
             return self.insert("ZWAMEDIAITEM", "WAMediaItem", values)
         if message.kind is Kind.CONTACT and message.vcard:
             name = _vcard_name(message.vcard) or message.text
-            values.update({"ZVCARDSTRING": message.vcard, "ZVCARDNAME": name, "ZTITLE": name})
+            # As WhatsApp writes a card: the name only in ZVCARDNAME, and the number of contacts in
+            # ZMOVIEDURATION.
+            values.update({"ZVCARDSTRING": message.vcard, "ZVCARDNAME": name,
+                           "ZMOVIEDURATION": max(1, message.vcard.upper().count("BEGIN:VCARD"))})
             return self.insert("ZWAMEDIAITEM", "WAMediaItem", values)
         media = message.media
         if media is None:
             return None
+        if message.kind is Kind.VOICE:
+            values["ZMEDIAORIGIN"] = VOICE_ORIGIN
         values.update({
             "ZFILESIZE": media.size or 0,
             "ZMOVIEDURATION": int(media.duration_s or 0),

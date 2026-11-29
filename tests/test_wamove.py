@@ -171,6 +171,24 @@ def test_parallel_media_preparation_matches_one_core(tmp_path: Path, monkeypatch
     assert results[0] == results[1] and results[0][2] == 1
 
 
+def test_voice_notes_and_contact_cards_match_whatsapp(tmp_path: Path) -> None:
+    make_msgstore(tmp_path / "msgstore.db")
+    make_media(tmp_path / "Media")
+    make_chatstorage(tmp_path / CHATSTORAGE)
+    archive = msgstore.parse(tmp_path / "msgstore.db")
+    writer = chatstorage.Writer(tmp_path / CHATSTORAGE, archive.lids)
+    writer.import_archive(archive, tmp_path / "Media")
+    writer.close()
+    conn = sqlite3.connect(tmp_path / CHATSTORAGE)
+    voice = conn.execute("SELECT m.ZMEDIASECTIONID, i.ZMEDIAORIGIN FROM ZWAMESSAGE m JOIN ZWAMEDIAITEM i "
+                         "ON i.Z_PK = m.ZMEDIAITEM WHERE m.ZSTANZAID='K103'").fetchone()
+    assert voice == (None, chatstorage.VOICE_ORIGIN)
+    card = conn.execute("SELECT m.ZTEXT, i.ZTITLE, i.ZVCARDNAME, i.ZMOVIEDURATION FROM ZWAMESSAGE m "
+                        "JOIN ZWAMEDIAITEM i ON i.Z_PK = m.ZMEDIAITEM WHERE m.ZSTANZAID='K105'").fetchone()
+    assert card == (None, None, "Bob Example", 1)
+    conn.close()
+
+
 def test_media_file_names_are_stable_across_builds(tmp_path: Path) -> None:
     (tmp_path / "first").mkdir()
     (tmp_path / "second").mkdir()
