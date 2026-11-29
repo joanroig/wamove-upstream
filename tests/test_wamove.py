@@ -96,6 +96,31 @@ def import_fixture(tmp_path: Path) -> tuple[Path, chatstorage.Report]:
     return tmp_path / CHATSTORAGE, report
 
 
+def test_documents_and_links_are_written_like_whatsapp(tmp_path: Path) -> None:
+    make_msgstore(tmp_path / "msgstore.db")
+    conn = sqlite3.connect(tmp_path / "msgstore.db")
+    conn.execute("INSERT INTO message VALUES (140, 10, 0, 'K140', 2, 0, 1726000009700, 0, "
+                 "'look: https://example.com/a?b=1', 0)")
+    conn.commit()
+    conn.close()
+    make_media(tmp_path / "Media")
+    make_chatstorage(tmp_path / CHATSTORAGE)
+    archive = msgstore.parse(tmp_path / "msgstore.db")
+    writer = chatstorage.Writer(tmp_path / CHATSTORAGE, archive.lids)
+    writer.import_archive(archive, tmp_path / "Media")
+    writer.close()
+    conn = sqlite3.connect(tmp_path / CHATSTORAGE)
+    text, section, title, columns = conn.execute(
+        "SELECT m.ZTEXT, m.ZMEDIASECTIONID, i.ZTITLE, i.* FROM ZWAMESSAGE m JOIN ZWAMEDIAITEM i "
+        "ON i.Z_PK = m.ZMEDIAITEM WHERE m.ZSTANZAID='K109'").fetchone()[:4]
+    assert text == "report.pdf" and section.startswith("doc-") and title is None
+    photo_section = conn.execute("SELECT ZMEDIASECTIONID FROM ZWAMESSAGE WHERE ZSTANZAID='K102'").fetchone()[0]
+    assert not photo_section.startswith("doc-")
+    flags = dict(conn.execute("SELECT ZSTANZAID, ZFLAGS FROM ZWAMESSAGE WHERE ZSTANZAID IN ('K140', 'K100')"))
+    assert flags["K140"] & chatstorage.LINK_FLAG and not flags["K100"] & chatstorage.LINK_FLAG
+    conn.close()
+
+
 def test_media_file_names_are_stable_across_builds(tmp_path: Path) -> None:
     (tmp_path / "first").mkdir()
     (tmp_path / "second").mkdir()

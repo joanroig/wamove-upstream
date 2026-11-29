@@ -33,6 +33,9 @@ IOS_TYPE = {
 INDIVIDUAL = 0
 GROUP = 1
 MEDIA_PREFIX = "Message/"
+# WhatsApp sets this ZFLAGS bit on text messages that contain a link; the chat's Links tab lists them.
+LINK_FLAG = 0x8000
+LINK = re.compile(r"(?i)\b(?:https?://|www\.)\S")
 MEDIA_NAMESPACE = uuid.UUID("5b0f3c1e-8a4d-4f6e-9c2b-7d1a0e6f4b38")  # names imported media files
 SYSTEM_TYPES = (6, 10)
 VISUAL_KINDS = frozenset({Kind.IMAGE, Kind.VIDEO, Kind.GIF, Kind.STICKER})
@@ -90,9 +93,24 @@ def _vcard_name(vcard: str) -> str | None:
     return next((line.split(":", 1)[-1].strip() for line in vcard.splitlines() if line.startswith("FN")), None)
 
 
+def _document_name(message: Message) -> str | None:
+    media = message.media
+    if media is None:
+        return None
+    return media.file_name or (PurePosixPath(media.android_path).name if media.android_path else None)
+
+
 def _section(ms: int) -> str:
     d = datetime.datetime.fromtimestamp(ms / 1000, tz=datetime.timezone.utc)
     return f"{d.year}-{d.month:02d}"
+
+
+def _media_section(message: Message) -> str | None:
+    """Which tab of the chat's media browser lists the message: documents go to Docs, the rest to Media."""
+    if message.kind not in MEDIA_KINDS or message.kind is Kind.STICKER:
+        return None
+    prefix = "doc-" if message.kind is Kind.DOCUMENT else ""
+    return prefix + _section(message.timestamp_ms)
 
 
 @functools.lru_cache(maxsize=4)
@@ -366,6 +384,8 @@ class Writer:
         kind_type = IOS_TYPE.get(message.kind, 0)
         is_media = message.kind in MEDIA_KINDS
         text = None if is_media else message.text
+        if message.kind is Kind.DOCUMENT:
+            text = _document_name(message)  # WhatsApp shows a document's name from the message text
         if message.kind is Kind.LOCATION and not message.location:
             kind_type, text = 0, message.text or "[Location]"
         if message.kind is Kind.CONTACT and not message.vcard:
@@ -383,7 +403,8 @@ class Writer:
             "ZMESSAGESTATUS": conv["msg_status_out"] if message.from_me else conv["msg_status_in"],
             "ZMESSAGEERRORSTATUS": 0,
             "ZSTARRED": int(message.starred),
-            "ZFLAGS": conv["flags_by_type"].get(f"{int(message.from_me)}:{kind_type}", fallback),
+            "ZFLAGS": conv["flags_by_type"].get(f"{int(message.from_me)}:{kind_type}", fallback)
+            | (LINK_FLAG if kind_type == 0 and text and LINK.search(text) else 0),
             "ZSPOTLIGHTSTATUS": conv["msg_spot"],
             "ZDOCID": 0,
             "ZCHILDMESSAGESDELIVEREDCOUNT": 0,
@@ -398,7 +419,7 @@ class Writer:
             "ZFROMJID": None if message.from_me else (chat.jid if chat.is_group else peer),
             "ZTOJID": (chat.jid if chat.is_group else peer) if message.from_me else None,
             "ZSTANZAID": message.key_id,
-            "ZMEDIASECTIONID": _section(message.timestamp_ms) if is_media and message.kind is not Kind.STICKER else None,
+            "ZMEDIASECTIONID": _media_section(message),
             "ZTEXT": text,
             "ZPUSHNAME": push_name,
             "ZGROUPMEMBER": member,
@@ -429,8 +450,13 @@ class Writer:
         values.update({
             "ZFILESIZE": media.size or 0,
             "ZMOVIEDURATION": int(media.duration_s or 0),
-            "ZTITLE": media.file_name if message.kind is Kind.DOCUMENT else media.caption,
+            "ZTITLE": media.caption,
         })
+        if message.kind is Kind.DOCUMENT:
+            name = _document_name(message)
+            # The file name goes in ZAUTHORNAME, as WhatsApp writes it; ZTITLE is only a real caption.
+            values["ZAUTHORNAME"] = name
+            values["ZTITLE"] = media.caption if media.caption and media.caption != name else None
         if conv["mime_in_vcard"] and media.mime_type:
             values["ZVCARDSTRING"] = media.mime_type
         size = (media.width, media.height) if media.width and media.height else None
