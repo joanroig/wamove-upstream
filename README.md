@@ -139,6 +139,8 @@ Tested once, in September 2026, from a Pixel 10 Pro XL to an iPhone on iOS 27.0:
 - **The restore is refused:** turn off Find My on the iPhone and run `wamove restore` again.
 - **WhatsApp is not in the iPhone backup:** install and register WhatsApp on the iPhone, then run `backup` again.
 
+For problems after a restore, such as duplicated photos, WhatsApp using too much space, WhatsApp crashing at launch or slow chats, see [docs/troubleshooting.md](docs/troubleshooting.md).
+
 ## Development
 
 ```sh
