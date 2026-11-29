@@ -158,6 +158,22 @@ Each `.ips` file is a JSON header line followed by JSON. The `asi` field and the
 
 **Fix.** wamove now does that on all cores; a build of about 833,000 messages and 79,000 media files went from about 20 minutes to under 6. Set `WAMOVE_JOBS` to limit the number of threads. Writing the messages themselves stays on one core, because SQLite takes one writer at a time.
 
+## Replies do not show the message they quote
+
+**Symptoms.** Imported replies appear as plain messages, without the quoted message above them.
+
+**Cause.** WhatsApp keeps a reply's quote in the metadata of the reply's media item: the quoted message's ID, its sender and a copy of the quoted content. Earlier versions of wamove did not write it.
+
+**Fix.** Fixed in wamove for replies quoting text, photos, stickers, videos, GIFs, voice notes, audio, documents, locations and contact cards, written the way WhatsApp writes its own replies to imported messages. Quotes of view-once media, albums and polls are left out.
+
+## Videos or photos I deleted on Android appear but do not play
+
+**Symptoms.** Some media messages show on the iPhone as a video or photo that cannot be opened, for example ones whose files you deleted on Android to free up space.
+
+**Cause.** Deleting a file on Android, in WhatsApp's storage manager or the gallery, keeps the message and shows a placeholder. wamove moves every message, so the placeholder comes across without a file. Media never downloaded on Android looks the same.
+
+**Fix.** None needed: this matches the Android state. Delete those messages on the iPhone if you do not want them.
+
 ## WhatsApp is larger on the iPhone than on Android
 
 **Symptoms.** WhatsApp uses a few GB more on the iPhone than the media folder did on Android. In our case 26 GB against 22 GB.
@@ -169,7 +185,7 @@ Each `.ips` file is a JSON header line followed by JSON. The `asi` field and the
 ## Things that cannot be recovered
 
 - **HD videos never downloaded on Android:** they have no file, so they cannot be moved. In our case that was 91 of 185 HD videos.
-- **Media missing on Android:** files listed in the database but absent from the phone's `Media` folder stay missing. `wamove build` reports how many.
+- **Media missing on Android:** files listed in the database but absent from the phone's `Media` folder, including files you deleted there, stay missing and show as placeholders. `wamove build` reports how many.
 - **Messages that only reached the iPhone** after a migration are lost if you migrate again from Android. Snapshot the iPhone first if you want to keep them for reference.
 
 ## Working with logs
