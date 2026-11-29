@@ -9,6 +9,7 @@ Problems found while migrating a large account (265 chats, about 833,000 message
 - **Use `wamove build` for every restore copy.** It edits the database the registered WhatsApp created and prepares the backup for restoring. Do not assemble restore copies by hand.
 - **Restore onto an empty WhatsApp when redoing a migration.** A restore never deletes files on the iPhone. To start over, delete WhatsApp, reinstall it, register, then `backup`, `build` and `restore` again.
 - **Check a backup before relying on it.** It must contain `ChatStorage.sqlite` with data (see [An iPhone backup is incomplete](#an-iphone-backup-is-incomplete)).
+- **Compare with a message WhatsApp wrote itself.** For anything that looks wrong in the app, send one native example of that kind of message from the iPhone, back it up, and compare its rows field by field with an imported one. Every fix below was found that way.
 - **Run one wamove command per work folder at a time.** Two builds in the same folder write to the same `ios/patched/` and can collide.
 
 ## Photos and videos appear twice, and one copy will not play
@@ -108,6 +109,54 @@ Each `.ips` file is a JSON header line followed by JSON. The `asi` field and the
 **Cause.** The backup was interrupted, for example while the iPhone waited for its passcode. `Status.plist` can still say `finished` when the folder was seeded from an older backup, so it proves nothing.
 
 **Fix.** Take the backup again, with the iPhone unlocked, and enter the passcode when asked. Before using a backup, read `ChatStorage.sqlite` from it and run `PRAGMA integrity_check`.
+
+## Documents show as "Untitled" under Media
+
+**Symptoms.** Imported PDFs and other files appear in the chat's Media tab as "Untitled" items that cannot be opened or previewed there, and Docs does not list them. Documents sent from the iPhone itself look fine.
+
+**Cause.** WhatsApp shows a document's name from the message text (`ZTEXT`), keeps the file name in the media item's `ZAUTHORNAME`, and lists documents under the media section `doc-YYYY-MM`. Earlier versions of wamove left the text empty, put the file name in `ZTITLE` (where a caption belongs) and gave documents the plain `YYYY-MM` section of photos and videos.
+
+**Fix.** Fixed in wamove. This applies to every file sent as a document, not only PDFs.
+
+## The Links tab is empty
+
+**Symptoms.** Links in imported messages are tappable in the chat, but the chat's Links tab says there are none.
+
+**Cause.** The Links tab does not search messages. It reads `ZWAMESSAGEDATAITEM`, which gets a row for every link when a message is sent: the message, its date, the chat as `p` plus its row number, the link in `ZCONTENT1` and as written in `ZMATCHEDTEXT`, and the month as section. Such a message also carries `ZFLAGS` bit `0x8000`. Imported messages had neither.
+
+**Fix.** Fixed in wamove: every link in an imported text message gets that row and the flag.
+
+## Voice notes appear under Media
+
+**Symptoms.** Voice notes and audio files show up in the Media tab as items that cannot be opened there.
+
+**Cause.** WhatsApp gives voice notes and audio no media section; earlier versions of wamove gave them one. WhatsApp also marks a recorded voice note with `ZMEDIAORIGIN` 1.
+
+**Fix.** Fixed in wamove. Contact cards are now also written as WhatsApp writes them: the name only in `ZVCARDNAME`, and the number of contacts in `ZMOVIEDURATION`.
+
+## Videos and GIFs have no thumbnails
+
+**Symptoms.** Imported videos and GIFs show as grey or black boxes until they are opened. Photos have thumbnails.
+
+**Cause.** wamove made video thumbnails with FFmpeg only and skipped them silently when it was not installed.
+
+**Fix.** Install FFmpeg (`brew install ffmpeg`). Without it, wamove now takes the first frame from macOS Quick Look.
+
+## Group senders show as phone numbers
+
+**Symptoms.** In groups, messages from people who are not in the iPhone's contacts show a phone number instead of "~ Name".
+
+**Cause.** WhatsApp shows the name people chose for themselves, which it keeps in `ZWAPROFILEPUSHNAME` and learns from new messages. The Android backup does not contain these names: `lid_display_name` in `msgstore.db` only holds masked numbers such as "+49∙∙∙∙∙∙∙∙34", and Android keeps the real names in `wa.db`, which is not part of WhatsApp's backup.
+
+**Fix.** None from the backup. Once someone writes again, WhatsApp learns their name and shows it on their older messages too.
+
+## A build takes a long time
+
+**Symptoms.** A large build takes 20 minutes or more while the Mac's CPU monitor shows almost nothing in use.
+
+**Cause.** Earlier versions hashed, made thumbnails and copied media one file at a time, on one core.
+
+**Fix.** wamove now does that on all cores; a build of about 833,000 messages and 79,000 media files went from about 20 minutes to under 6. Set `WAMOVE_JOBS` to limit the number of threads. Writing the messages themselves stays on one core, because SQLite takes one writer at a time.
 
 ## WhatsApp is larger on the iPhone than on Android
 
