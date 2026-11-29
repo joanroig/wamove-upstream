@@ -111,11 +111,19 @@ def test_documents_and_links_are_written_like_whatsapp(tmp_path: Path) -> None:
     make_msgstore(tmp_path / "msgstore.db")
     conn = sqlite3.connect(tmp_path / "msgstore.db")
     conn.execute("INSERT INTO message VALUES (140, 10, 0, 'K140', 2, 0, 1726000009700, 0, "
-                 "'look: https://example.com/a?b=1', 0)")
+                 "'look: https://example.com/a?b=1, and www.example.org.', 0)")
     conn.commit()
     conn.close()
     make_media(tmp_path / "Media")
     make_chatstorage(tmp_path / CHATSTORAGE)
+    conn = sqlite3.connect(tmp_path / CHATSTORAGE)
+    conn.execute("CREATE TABLE ZWAMESSAGEDATAITEM (Z_PK INTEGER PRIMARY KEY, Z_ENT INTEGER, Z_OPT INTEGER, "
+                 "ZINDEX INTEGER, ZOWNSTHUMBNAIL INTEGER, ZTYPE INTEGER, ZMESSAGE INTEGER, ZDATE TIMESTAMP, "
+                 "ZCHATJID VARCHAR, ZCONTENT1 VARCHAR, ZCONTENT2 VARCHAR, ZMATCHEDTEXT VARCHAR, ZSECTIONID VARCHAR, "
+                 "ZSENDERJID VARCHAR, ZSUMMARY VARCHAR, ZTHUMBNAILPATH VARCHAR, ZTITLE VARCHAR)")
+    conn.execute("INSERT INTO Z_PRIMARYKEY VALUES (10, 'WAMessageDataItem', 0, 0)")
+    conn.commit()
+    conn.close()
     archive = msgstore.parse(tmp_path / "msgstore.db")
     writer = chatstorage.Writer(tmp_path / CHATSTORAGE, archive.lids)
     writer.import_archive(archive, tmp_path / "Media")
@@ -129,6 +137,12 @@ def test_documents_and_links_are_written_like_whatsapp(tmp_path: Path) -> None:
     assert not photo_section.startswith("doc-")
     flags = dict(conn.execute("SELECT ZSTANZAID, ZFLAGS FROM ZWAMESSAGE WHERE ZSTANZAID IN ('K140', 'K100')"))
     assert flags["K140"] & chatstorage.LINK_FLAG and not flags["K100"] & chatstorage.LINK_FLAG
+    links = conn.execute("SELECT d.ZINDEX, d.ZCONTENT1, d.ZMATCHEDTEXT, d.ZCHATJID, d.ZSECTIONID, m.ZCHATSESSION "
+                         "FROM ZWAMESSAGEDATAITEM d JOIN ZWAMESSAGE m ON m.Z_PK = d.ZMESSAGE").fetchall()
+    assert len(links) == 2
+    assert [(i, c, t) for i, c, t, *_ in links] == [(0, "https://example.com/a?b=1", "https://example.com/a?b=1"),
+                                                     (1, "http://www.example.org", "www.example.org")]
+    assert all(chat == f"p{session}" and section for *_, chat, section, session in links)
     conn.close()
 
 

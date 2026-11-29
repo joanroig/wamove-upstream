@@ -37,6 +37,8 @@ MEDIA_PREFIX = "Message/"
 # WhatsApp sets this ZFLAGS bit on text messages that contain a link; the chat's Links tab lists them.
 LINK_FLAG = 0x8000
 LINK = re.compile(r"(?i)\b(?:https?://|www\.)\S")
+LINK_TEXT = re.compile(r"(?i)\b(?:https?://|www\.)[^\s<>\"]+")
+LINK_TRAILING = ".,;:!?'\")]}>"
 MEDIA_NAMESPACE = uuid.UUID("5b0f3c1e-8a4d-4f6e-9c2b-7d1a0e6f4b38")  # names imported media files
 SYSTEM_TYPES = (6, 10)
 VISUAL_KINDS = frozenset({Kind.IMAGE, Kind.VIDEO, Kind.GIF, Kind.STICKER})
@@ -110,6 +112,18 @@ def _document_name(message: Message) -> str | None:
 def _section(ms: int) -> str:
     d = datetime.datetime.fromtimestamp(ms / 1000, tz=datetime.timezone.utc)
     return f"{d.year}-{d.month:02d}"
+
+
+def _links(text: str) -> list[str]:
+    """The links in a message, as the text shows them, without trailing punctuation."""
+    found = []
+    for match in LINK_TEXT.finditer(text):
+        link = match.group(0)
+        while link and link[-1] in LINK_TRAILING and not (link[-1] == ")" and link.count("(") >= link.count(")")):
+            link = link[:-1]
+        if link:
+            found.append(link)
+    return found
 
 
 def _media_section(message: Message) -> str | None:
@@ -432,6 +446,15 @@ class Writer:
             "ZPUSHNAME": push_name,
             "ZGROUPMEMBER": member,
         })
+        if kind_type == 0 and text and "ZWAMESSAGEDATAITEM" in self.columns and "WAMessageDataItem" in self.entities:
+            # The chat's Links tab lists these rows, one per link, as WhatsApp writes them for a sent link.
+            for index, link in enumerate(_links(text)):
+                self.insert("ZWAMESSAGEDATAITEM", "WAMessageDataItem", {
+                    "ZMESSAGE": pk, "ZINDEX": index, "ZTYPE": 0, "ZOWNSTHUMBNAIL": 0,
+                    "ZDATE": cocoa(message.timestamp_ms), "ZCHATJID": f"p{session}",
+                    "ZCONTENT1": link if "://" in link else "http://" + link, "ZMATCHEDTEXT": link,
+                    "ZSECTIONID": _section(message.timestamp_ms),
+                })
         wants_item = is_media or (message.kind is Kind.LOCATION and message.location) or \
             (message.kind is Kind.CONTACT and message.vcard)
         if wants_item and "ZWAMEDIAITEM" in self.columns:
